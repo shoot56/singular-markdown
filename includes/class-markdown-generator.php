@@ -602,7 +602,7 @@ class Singular_Markdown_Generator {
 			$html = self::fallback_content_html( $post_id );
 		}
 
-		$fragment = self::extract_main_fragment_html( $html );
+		$fragment = self::extract_main_fragment_html( $html, $post_id );
 		if ( '' === $fragment ) {
 			$fragment = self::fallback_content_html( $post_id );
 		}
@@ -744,7 +744,7 @@ class Singular_Markdown_Generator {
 	 * @param string $full_html Full document HTML.
 	 * @return string HTML fragment (with body wrapper for DOM).
 	 */
-	private static function extract_main_fragment_html( $full_html ) {
+	private static function extract_main_fragment_html( $full_html, $post_id = 0 ) {
 		$dom = self::html_to_dom( $full_html );
 		if ( ! $dom ) {
 			return '';
@@ -752,7 +752,7 @@ class Singular_Markdown_Generator {
 
 		$xpath = new DOMXPath( $dom );
 
-		foreach ( self::get_main_content_selector_candidates() as $sel ) {
+		foreach ( self::get_post_content_selector_candidates( $post_id ) as $sel ) {
 			$sel = trim( (string) $sel );
 			if ( '' === $sel ) {
 				continue;
@@ -775,6 +775,32 @@ class Singular_Markdown_Generator {
 
 		$body = $dom->getElementsByTagName( 'body' )->item( 0 );
 		return $body ? self::inner_html( $body ) : '';
+	}
+
+	/**
+	 * Main content selectors with post-specific Elementor/WP wrappers first.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return string[]
+	 */
+	private static function get_post_content_selector_candidates( $post_id ) {
+		$post_id = absint( $post_id );
+		if ( $post_id <= 0 ) {
+			return self::get_main_content_selector_candidates();
+		}
+
+		$selectors = array(
+			'.elementor-' . $post_id,
+			'#post-' . $post_id,
+		);
+
+		foreach ( self::get_main_content_selector_candidates() as $selector ) {
+			if ( ! in_array( $selector, $selectors, true ) ) {
+				$selectors[] = $selector;
+			}
+		}
+
+		return $selectors;
 	}
 
 	/**
@@ -993,16 +1019,249 @@ class Singular_Markdown_Generator {
 				return self::convert_children( $node, $heading_bump );
 
 			case 'img':
-				$src = $node->getAttribute( 'src' );
-				$alt = $node->getAttribute( 'alt' );
-				if ( '' === $src ) {
-					return '';
-				}
-				return '![' . self::escape_md_alt( $alt ) . '](' . self::escape_md_url( $src ) . ")\n\n";
+				$image = self::convert_image_element( $node );
+				return '' === $image ? '' : $image . "\n\n";
 
 			default:
 				return self::convert_inline_children( $node );
 		}
+	}
+
+	/**
+	 * Convert an image element to Markdown.
+	 *
+	 * Handles rendered lazy-load markup where src is a placeholder and the real
+	 * image lives in data attributes such as NitroPack's nitro-lazy-src.
+	 *
+	 * @param DOMElement $img Image element.
+	 * @return string Markdown image or empty.
+	 */
+	private static function convert_image_element( DOMElement $img ) {
+		$src = self::resolve_image_src( $img );
+		if ( '' === $src ) {
+			return '';
+		}
+
+		return '![' . self::escape_md_alt( $img->getAttribute( 'alt' ) ) . '](' . self::escape_md_url( $src ) . ')';
+	}
+
+	/**
+	 * Resolve the best usable image URL from normal and lazy-load attributes.
+	 *
+	 * @param DOMElement $img Image element.
+	 * @return string URL or empty.
+	 */
+	private static function resolve_image_src( DOMElement $img ) {
+		$attachment_url = self::resolve_attachment_image_src( $img );
+		if ( '' !== $attachment_url ) {
+			return $attachment_url;
+		}
+
+		$source_attributes = array(
+			'src',
+			'nitro-lazy-src',
+			'data-nitro-lazy-src',
+			'data-src',
+			'data-lazy-src',
+			'data-original',
+			'data-ll-src',
+		);
+
+		/**
+		 * Ordered image URL attributes checked during Markdown conversion.
+		 *
+		 * @param string[]   $source_attributes Attribute names.
+		 * @param DOMElement $img               Image element.
+		 */
+		$source_attributes = (array) apply_filters( 'singular_markdown_image_source_attributes', $source_attributes, $img );
+
+		foreach ( $source_attributes as $attribute ) {
+			$url = $img->getAttribute( (string) $attribute );
+			if ( self::is_usable_media_url( $url ) ) {
+				return self::normalize_media_url( $url );
+			}
+		}
+
+		$srcset_attributes = array(
+			'srcset',
+			'nitro-lazy-srcset',
+			'data-nitro-lazy-srcset',
+			'data-srcset',
+			'data-lazy-srcset',
+		);
+
+		/**
+		 * Ordered srcset attributes checked during Markdown conversion.
+		 *
+		 * @param string[]   $srcset_attributes Attribute names.
+		 * @param DOMElement $img               Image element.
+		 */
+		$srcset_attributes = (array) apply_filters( 'singular_markdown_image_srcset_attributes', $srcset_attributes, $img );
+
+		foreach ( $srcset_attributes as $attribute ) {
+			$url = self::first_usable_srcset_url( $img->getAttribute( (string) $attribute ) );
+			if ( '' !== $url ) {
+				return $url;
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Resolve a WordPress attachment URL from common wp-image-{id} classes.
+	 *
+	 * @param DOMElement $img Image element.
+	 * @return string URL or empty.
+	 */
+	private static function resolve_attachment_image_src( DOMElement $img ) {
+		if ( ! function_exists( 'wp_get_attachment_url' ) ) {
+			return '';
+		}
+
+		$classes = $img->getAttribute( 'class' );
+		if ( ! preg_match( '/(?:^|\s)wp-image-(\d+)(?:\s|$)/', $classes, $matches ) ) {
+			return '';
+		}
+
+		$url = wp_get_attachment_url( (int) $matches[1] );
+		if ( ! self::is_usable_media_url( $url ) ) {
+			return '';
+		}
+
+		return self::normalize_media_url( $url );
+	}
+
+	/**
+	 * Extract the first usable URL from a srcset-like value.
+	 *
+	 * @param string $srcset Srcset value.
+	 * @return string URL or empty.
+	 */
+	private static function first_usable_srcset_url( $srcset ) {
+		if ( '' === trim( (string) $srcset ) ) {
+			return '';
+		}
+
+		foreach ( explode( ',', (string) $srcset ) as $candidate ) {
+			$parts = preg_split( '/\s+/', trim( $candidate ) );
+			$url   = isset( $parts[0] ) ? $parts[0] : '';
+			if ( self::is_usable_media_url( $url ) ) {
+				return self::normalize_media_url( $url );
+			}
+		}
+
+		return '';
+	}
+
+	/**
+	 * Determine whether a media URL is suitable for Markdown output.
+	 *
+	 * @param string $url URL candidate.
+	 * @return bool
+	 */
+	private static function is_usable_media_url( $url ) {
+		$url = trim( (string) $url );
+
+		if ( '' === $url ) {
+			return false;
+		}
+
+		if ( 0 === stripos( $url, 'data:' ) || 0 === stripos( $url, 'about:' ) ) {
+			return false;
+		}
+
+		return '' !== esc_url_raw( $url );
+	}
+
+	/**
+	 * Normalize optimized NitroPack media URLs back to their source URL when possible.
+	 *
+	 * NitroPack CDN/static URLs include the source host/path after the
+	 * optimization segment, for example:
+	 * cdn-*.nitrocdn.com/.../example.com/wp-content/uploads/image.jpg
+	 * example.com/nitropack_static/.../example.com/wp-content/uploads/image.jpg.
+	 *
+	 * @param string $url URL candidate.
+	 * @return string Normalized URL.
+	 */
+	private static function normalize_media_url( $url ) {
+		$url = trim( (string) $url );
+
+		if ( '' === $url ) {
+			return '';
+		}
+
+		$normalized = self::extract_nitropack_source_media_url( $url );
+		if ( '' !== $normalized ) {
+			return $normalized;
+		}
+
+		return $url;
+	}
+
+	/**
+	 * Extract original upload URL embedded inside a NitroPack optimized URL.
+	 *
+	 * @param string $url URL candidate.
+	 * @return string Original media URL or empty.
+	 */
+	private static function extract_nitropack_source_media_url( $url ) {
+		$parts = wp_parse_url( $url );
+		if ( empty( $parts['path'] ) ) {
+			return '';
+		}
+
+		$host = isset( $parts['host'] ) ? (string) $parts['host'] : '';
+		$path = (string) $parts['path'];
+
+		$is_nitropack_url = (
+			( '' !== $host && false !== stripos( $host, 'nitrocdn.com' ) )
+			|| false !== stripos( $path, 'nitropack_static' )
+		);
+		if ( ! $is_nitropack_url ) {
+			return '';
+		}
+
+		$path_segments = array_values(
+			array_filter(
+				explode( '/', $path ),
+				static function ( $segment ) {
+					return '' !== $segment;
+				}
+			)
+		);
+		$wp_index      = false;
+
+		foreach ( $path_segments as $index => $segment ) {
+			if (
+				'wp-content' === $segment
+				&& $index > 0
+				&& ! empty( $path_segments[ $index + 1 ] )
+				&& 'uploads' === $path_segments[ $index + 1 ]
+			) {
+				$wp_index = $index;
+				break;
+			}
+		}
+
+		if ( false === $wp_index ) {
+			return '';
+		}
+
+		$source_host = rawurldecode( $path_segments[ $wp_index - 1 ] );
+		if ( false === strpos( $source_host, '.' ) || ! preg_match( '/^[a-z0-9.-]+$/i', $source_host ) ) {
+			return '';
+		}
+
+		$source_path = implode( '/', array_slice( $path_segments, $wp_index ) );
+		$source_url  = 'https://' . $source_host . '/' . $source_path;
+
+		if ( ! self::is_usable_media_url( $source_url ) ) {
+			return '';
+		}
+
+		return $source_url;
 	}
 
 	/**
