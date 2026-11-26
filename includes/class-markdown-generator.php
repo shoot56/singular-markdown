@@ -990,6 +990,8 @@ class Singular_Markdown_Generator {
 			case 'article':
 			case 'main':
 			case 'figure':
+			case 'header':
+			case 'nav':
 				return self::convert_children( $node, $heading_bump );
 
 			case 'img':
