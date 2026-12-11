@@ -787,12 +787,30 @@ class Singular_Markdown_Generator {
 		if ( '' === $html ) {
 			return null;
 		}
+		$html = self::strip_embedded_markup( $html );
 		libxml_use_internal_errors( true );
 		$dom = new DOMDocument();
 		$wrapped = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' . $html . '</body></html>';
 		$dom->loadHTML( $wrapped, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD );
 		libxml_clear_errors();
 		return $dom;
+	}
+
+	/**
+	 * Remove script, style, and noscript before DOM parsing.
+	 *
+	 * DOMDocument treats a `<` inside JavaScript (for example `d<rad`) as the
+	 * end of the script element and then emits the rest of the script as text.
+	 *
+	 * @param string $html HTML string.
+	 * @return string
+	 */
+	private static function strip_embedded_markup( $html ) {
+		$html = (string) $html;
+		$html = preg_replace( '#<script\b[^>]*>.*?</script>#is', '', $html );
+		$html = preg_replace( '#<style\b[^>]*>.*?</style>#is', '', $html );
+		$html = preg_replace( '#<noscript\b[^>]*>.*?</noscript>#is', '', $html );
+		return is_string( $html ) ? $html : '';
 	}
 
 	/**
@@ -909,6 +927,9 @@ class Singular_Markdown_Generator {
 		if ( ! ( $node instanceof DOMElement ) ) {
 			return '';
 		}
+		if ( self::is_decorative_aria_hidden( $node ) ) {
+			return '';
+		}
 
 		$tag = strtolower( $node->nodeName );
 
@@ -936,6 +957,9 @@ class Singular_Markdown_Generator {
 				return '';
 
 			case 'a':
+				if ( self::element_has_block_child( $node ) ) {
+					return self::convert_block_link( $node, $heading_bump );
+				}
 				$t = trim( self::convert_link_element( $node ) );
 				return '' === $t ? '' : $t . "\n\n";
 
@@ -995,16 +1019,173 @@ class Singular_Markdown_Generator {
 				return self::convert_children( $node, $heading_bump );
 
 			case 'img':
-				$src = $node->getAttribute( 'src' );
-				$alt = $node->getAttribute( 'alt' );
+				$src = self::resolve_image_url( $node );
 				if ( '' === $src ) {
 					return '';
 				}
-				return '![' . self::escape_md_alt( $alt ) . '](' . self::escape_md_url( $src ) . ")\n\n";
+				$alt = $node->getAttribute( 'alt' );
+				return '![' . self::escape_md_alt( $alt ) . '](' . $src . ")\n\n";
 
 			default:
-				return self::convert_inline_children( $node );
+				if ( self::element_has_block_child( $node ) ) {
+					return self::convert_children( $node, $heading_bump );
+				}
+				$t = trim( self::convert_inline_children( $node ) );
+				return '' === $t ? '' : $t . "\n\n";
 		}
+	}
+
+	/**
+	 * Skip aria-hidden clones that only repeat images or icons.
+	 *
+	 * Collapsed accordion panels are also aria-hidden, and those still hold the answer text.
+	 *
+	 * @param DOMElement $node Element.
+	 * @return bool
+	 */
+	private static function is_decorative_aria_hidden( DOMElement $node ) {
+		if ( 'true' !== strtolower( trim( $node->getAttribute( 'aria-hidden' ) ) ) ) {
+			return false;
+		}
+		return ! self::element_contains_block( $node );
+	}
+
+	/**
+	 * Whether an element or one of its descendants is a text block.
+	 *
+	 * @param DOMElement $el Element.
+	 * @return bool
+	 */
+	private static function element_contains_block( DOMElement $el ) {
+		$blocks = array(
+			'blockquote',
+			'h1',
+			'h2',
+			'h3',
+			'h4',
+			'h5',
+			'h6',
+			'li',
+			'ol',
+			'p',
+			'pre',
+			'table',
+			'ul',
+		);
+		if ( in_array( strtolower( $el->nodeName ), $blocks, true ) ) {
+			return true;
+		}
+		foreach ( $el->getElementsByTagName( '*' ) as $desc ) {
+			if ( $desc instanceof DOMElement && in_array( strtolower( $desc->nodeName ), $blocks, true ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether an element contains a block-level child.
+	 *
+	 * Block-level anchors and buttons (cards, accordions) should keep headings
+	 * and paragraphs instead of being flattened into one line.
+	 *
+	 * @param DOMElement $el Element.
+	 * @return bool
+	 */
+	private static function element_has_block_child( DOMElement $el ) {
+		$blocks = array(
+			'address',
+			'article',
+			'blockquote',
+			'div',
+			'figure',
+			'footer',
+			'h1',
+			'h2',
+			'h3',
+			'h4',
+			'h5',
+			'h6',
+			'header',
+			'hr',
+			'main',
+			'nav',
+			'ol',
+			'p',
+			'pre',
+			'section',
+			'table',
+			'template',
+			'ul',
+		);
+		foreach ( $el->childNodes as $child ) {
+			if ( $child instanceof DOMElement && in_array( strtolower( $child->nodeName ), $blocks, true ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Convert a link that wraps block content, and point its first heading at the href.
+	 *
+	 * @param DOMElement $el           Link element.
+	 * @param int        $heading_bump Heading bump.
+	 * @return string
+	 */
+	private static function convert_block_link( DOMElement $el, $heading_bump ) {
+		$inner = trim( self::convert_children( $el, $heading_bump ) );
+		if ( '' === $inner ) {
+			return '';
+		}
+		$href = self::escape_md_url( $el->getAttribute( 'href' ) );
+		if ( '' === $href ) {
+			return $inner . "\n\n";
+		}
+		$replaced = preg_replace_callback(
+			'/^(#{1,6} )(.+)$/m',
+			static function ( $matches ) use ( $href ) {
+				return $matches[1] . '[' . self::escape_md_link_text( $matches[2] ) . '](' . $href . ')';
+			},
+			$inner,
+			1,
+			$count
+		);
+		if ( $count && is_string( $replaced ) ) {
+			$inner = $replaced;
+		}
+		return $inner . "\n\n";
+	}
+
+	/**
+	 * Prefer a real image URL over a lazy-load placeholder.
+	 *
+	 * @param DOMElement $node Image element.
+	 * @return string Escaped URL, or empty when no usable URL exists.
+	 */
+	private static function resolve_image_url( DOMElement $node ) {
+		$attrs = array( 'data-lazy-src', 'data-src', 'data-orig-file', 'data-original', 'src' );
+		foreach ( $attrs as $attr ) {
+			$url = html_entity_decode( trim( $node->getAttribute( $attr ) ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+			if ( '' === $url || self::is_placeholder_image_url( $url ) ) {
+				continue;
+			}
+			$safe = self::escape_md_url( $url );
+			if ( '' !== $safe ) {
+				return $safe;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Whether an image URL is a placeholder that should not be published.
+	 *
+	 * @param string $url URL.
+	 * @return bool
+	 */
+	private static function is_placeholder_image_url( $url ) {
+		return (bool) preg_match( '#^(data:|about:blank|\#)#i', $url );
 	}
 
 	/**
@@ -1117,10 +1298,13 @@ class Singular_Markdown_Generator {
 		$out = '';
 		foreach ( iterator_to_array( $el->childNodes ) as $child ) {
 			if ( XML_TEXT_NODE === $child->nodeType ) {
-				$out .= self::escape_md_inline( self::normalize_inline_text( $child->nodeValue ) );
+				$out = self::append_inline( $out, self::escape_md_inline( self::normalize_inline_text( $child->nodeValue ) ) );
 				continue;
 			}
 			if ( ! ( $child instanceof DOMElement ) ) {
+				continue;
+			}
+			if ( 'true' === strtolower( trim( $child->getAttribute( 'aria-hidden' ) ) ) ) {
 				continue;
 			}
 			$tag = strtolower( $child->nodeName );
@@ -1128,29 +1312,48 @@ class Singular_Markdown_Generator {
 				case 'strong':
 				case 'b':
 					$inner = trim( self::convert_inline_children( $child ) );
-					$out  .= '' !== $inner ? '**' . $inner . '**' : '';
+					$out   = self::append_inline( $out, '' !== $inner ? '**' . $inner . '**' : '' );
 					break;
 				case 'em':
 				case 'i':
 					$inner = trim( self::convert_inline_children( $child ) );
-					$out  .= '' !== $inner ? '*' . $inner . '*' : '';
+					$out   = self::append_inline( $out, '' !== $inner ? '*' . $inner . '*' : '' );
 					break;
 				case 'code':
 					$inner = trim( self::convert_inline_children( $child ) );
-					$out  .= '`' . str_replace( '`', '\`', $inner ) . '`';
+					$out   = self::append_inline( $out, '`' . str_replace( '`', '\`', $inner ) . '`' );
 					break;
 				case 'a':
-					$out .= self::convert_link_element( $child );
+					$out = self::append_inline( $out, self::convert_link_element( $child ) );
 					break;
 				case 'br':
-					$out .= ' ';
+					$out = self::append_inline( $out, ' ' );
+					break;
+				case 'img':
 					break;
 				default:
-					$out .= self::convert_inline_children( $child );
+					$out = self::append_inline( $out, self::convert_inline_children( $child ) );
 					break;
 			}
 		}
 		return $out;
+	}
+
+	/**
+	 * Join inline fragments, inserting a space where adjacent elements had none.
+	 *
+	 * @param string $out      Text so far.
+	 * @param string $addition Next fragment.
+	 * @return string
+	 */
+	private static function append_inline( $out, $addition ) {
+		if ( '' === $addition ) {
+			return $out;
+		}
+		if ( '' !== $out && ! preg_match( '/\s$/u', $out ) && ! preg_match( '/^[\s.,;:!?%\)\]]/u', $addition ) ) {
+			$out .= ' ';
+		}
+		return $out . $addition;
 	}
 
 	/**
@@ -1254,6 +1457,7 @@ class Singular_Markdown_Generator {
 		);
 		$markdown = implode( "\n", $lines );
 		$markdown = preg_replace( "/\n{3,}/", "\n\n", $markdown );
+		$markdown = str_replace( array( '[&hellip;]', '[…]', '[...]', '\[…\]', '\[...\]' ), '…', (string) $markdown );
 		return trim( (string) $markdown ) . "\n";
 	}
 
